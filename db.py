@@ -52,6 +52,12 @@ def _executemany(conn, query, params_list):
 def init_db():
     with get_conn() as conn:
         _execute(conn, """
+            CREATE TABLE IF NOT EXISTS guild_settings (
+                guild_id        TEXT PRIMARY KEY,
+                digest_limit    INTEGER NOT NULL DEFAULT 10
+            )
+        """)
+        _execute(conn, """
             CREATE TABLE IF NOT EXISTS articles (
                 id          SERIAL PRIMARY KEY,
                 url         TEXT UNIQUE NOT NULL,
@@ -235,6 +241,23 @@ def get_cluster_articles(cluster_id: int) -> list:
 def delete_subscription(guild_id: str):
     with get_conn() as conn:
         _execute(conn, "DELETE FROM subscriptions WHERE guild_id = %s", (guild_id,))
+
+
+# ── Guild settings ────────────────────────────────────────────────────────────
+
+def set_guild_limit(guild_id: str, limit: int):
+    with get_conn() as conn:
+        _execute(conn,
+            "INSERT INTO guild_settings (guild_id, digest_limit) VALUES (%s, %s) "
+            "ON CONFLICT (guild_id) DO UPDATE SET digest_limit = EXCLUDED.digest_limit",
+            (guild_id, limit),
+        )
+
+
+def get_guild_limit(guild_id: str) -> int:
+    with get_conn() as conn:
+        row = _fetchone(conn, "SELECT digest_limit FROM guild_settings WHERE guild_id = %s", (guild_id,))
+        return row["digest_limit"] if row else 10
 
 
 def get_all_subscriptions() -> list:

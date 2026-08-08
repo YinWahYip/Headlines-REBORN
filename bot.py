@@ -193,7 +193,7 @@ async def digest_loop():
         if not filtered:
             continue
 
-        digest_limit = sub.get("digest_limit") or 10
+        digest_limit = await loop.run_in_executor(None, db.get_guild_limit, sub["guild_id"])
         to_send = filtered[:digest_limit]
         try:
             await send_clusters(channel, to_send, header=f"📰 News Digest (every {interval_hours}h)")
@@ -215,7 +215,8 @@ async def cmd_digest(interaction: discord.Interaction, category: str = None, lim
 
     async def _run():
         sub = db.get_subscription(str(interaction.guild_id))
-        effective_limit = limit if limit is not None else (sub.get("digest_limit") or 10 if sub else 10)
+        saved_limit = db.get_guild_limit(str(interaction.guild_id))
+        effective_limit = limit if limit is not None else saved_limit
         effective_limit = max(1, min(effective_limit, 50))
         clusters = db.get_recent_clusters(category_filter=category)
         if sub and not category:
@@ -507,29 +508,20 @@ async def cmd_setcap(interaction: discord.Interaction, count: int):
         await interaction.followup.send(f"Max **{count}** stories per category per digest.", ephemeral=True)
 
 
-@bot.tree.command(name="setlimit", description="Set how many stories the auto-digest posts each time (default 10)")
-@app_commands.describe(count="Number of stories per auto-digest (1–50)")
+@bot.tree.command(name="setlimit", description="Set how many stories the digest posts each time (default 10)")
+@app_commands.describe(count="Number of stories per digest (1–50)")
 async def cmd_setlimit(interaction: discord.Interaction, count: int):
     if not interaction.user.guild_permissions.manage_channels:
         await interaction.response.send_message("You need Manage Channels permission.", ephemeral=True)
         return
-
     if count < 1 or count > 50:
         await interaction.response.send_message("Count must be between 1 and 50.", ephemeral=True)
         return
-
     await interaction.response.defer(ephemeral=True)
     loop = asyncio.get_event_loop()
-    sub = await loop.run_in_executor(None, db.get_subscription, str(interaction.guild_id))
-    if not sub:
-        await interaction.followup.send("No digest channel set. Run `/setup` first.", ephemeral=True)
-        return
-
-    await loop.run_in_executor(None, lambda: db.upsert_subscription(
-        str(interaction.guild_id), sub["channel_id"], digest_limit=count
-    ))
+    await loop.run_in_executor(None, db.set_guild_limit, str(interaction.guild_id), count)
     await interaction.followup.send(
-        f"Auto-digest will now post up to **{count}** stories per run.", ephemeral=True
+        f"Digest will now show up to **{count}** stories per run.", ephemeral=True
     )
 
 
@@ -546,12 +538,13 @@ async def cmd_forcedigest(interaction: discord.Interaction):
         return
     clusters = await loop.run_in_executor(None, db.get_unposted_clusters)
     filtered = apply_filters(clusters, sub)
-    digest_limit = sub.get("digest_limit") or 10
+    digest_limit = await loop.run_in_executor(None, db.get_guild_limit, str(interaction.guild_id))
+    to_send = filtered[:digest_limit]
     channel = bot.get_channel(int(sub["channel_id"]))
-    await send_clusters(channel, filtered[:digest_limit], header=f"📰 News Digest (limit {digest_limit})")
+    await send_clusters(channel, to_send, header=f"📰 News Digest (limit {digest_limit})")
     await loop.run_in_executor(None, db.update_last_posted, sub["guild_id"])
-    await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in filtered])
-    await interaction.followup.send(f"Done — posted {min(len(filtered), digest_limit)} stories.", ephemeral=True)
+    await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in to_send])
+    await interaction.followup.send(f"Done — posted {len(to_send)} stories.", ephemeral=True)
 
 
 @bot.tree.command(name="setinterval", description="Set how often the digest posts automatically (in hours)")
