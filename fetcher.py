@@ -1,6 +1,6 @@
 import socket
 import feedparser
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from config import FEEDS
 import db
 from zoneinfo import ZoneInfo
@@ -11,9 +11,21 @@ FEED_TIMEOUT_SEC = 7  # max seconds to wait for any single feed
 
 MAX_PER_FEED = 2  # hard cap on new articles pulled per source per fetch
 
+FRESHNESS_HOURS = 36  # reject articles older than this
+
 # Skip entries that are live streams or videos rather than readable articles
 SKIP_URL_PATTERNS = ["live", "video", "stream", "watch", "broadcast"]
 SKIP_TITLE_PATTERNS = ["live:", "watch live", "watch:", "live updates", "live stream"]
+
+
+def _is_fresh(entry) -> bool:
+    """Return True if the article was published within FRESHNESS_HOURS."""
+    parsed_time = entry.get("published_parsed")
+    if not parsed_time:
+        return True  # no date info — let it through rather than silently drop
+    pub_dt = datetime(*parsed_time[:6], tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - pub_dt
+    return age <= timedelta(hours=FRESHNESS_HOURS)
 
 
 def _is_article(url: str, title: str) -> bool:
@@ -53,6 +65,8 @@ def fetch_new_articles() -> list[dict]:
             if not url or not title:
                 continue
             if not _is_article(url, title):
+                continue
+            if not _is_fresh(entry):
                 continue
             if db.url_seen(url):
                 continue
