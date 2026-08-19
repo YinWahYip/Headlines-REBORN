@@ -1,7 +1,7 @@
 import json
 import os
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import psycopg2
 import psycopg2.extras
@@ -149,15 +149,17 @@ def insert_cluster(summary: str, category: str, outlets: list, article_ids: list
         return cluster_id
 
 
-def get_unposted_clusters(category_filter: str = None) -> list:
+def get_unposted_clusters(category_filter: str = None, max_age_hours: int = 48) -> list:
+    cutoff = (datetime.utcnow() - timedelta(hours=max_age_hours)).isoformat()
     with get_conn() as conn:
         if category_filter:
             return _fetchall(conn,
-                "SELECT * FROM clusters WHERE posted = 0 AND LOWER(category) LIKE %s ORDER BY created_at",
-                (f"%{category_filter.lower()}%",),
+                "SELECT * FROM clusters WHERE posted = 0 AND created_at >= %s AND LOWER(category) LIKE %s ORDER BY created_at",
+                (cutoff, f"%{category_filter.lower()}%"),
             )
         return _fetchall(conn,
-            "SELECT * FROM clusters WHERE posted = 0 ORDER BY created_at"
+            "SELECT * FROM clusters WHERE posted = 0 AND created_at >= %s ORDER BY created_at",
+            (cutoff,),
         )
 
 

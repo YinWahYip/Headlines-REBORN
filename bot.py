@@ -190,6 +190,8 @@ async def digest_loop():
         clusters = await loop.run_in_executor(None, db.get_unposted_clusters)
         filtered = apply_filters(clusters, sub)
 
+        print(f"[digest_loop] guild {sub['guild_id']}: {len(clusters)} unposted clusters, {len(filtered)} after filters")
+
         if not filtered:
             continue
 
