@@ -18,6 +18,7 @@ Rules:
 - Every headline index must appear in exactly one cluster
 - A headline with no match can be its own single-item cluster
 - Return ONLY valid JSON — no markdown, no explanation
+- The exception is ONN - leave as is
 
 Output format — a JSON array where each element is:
 {{

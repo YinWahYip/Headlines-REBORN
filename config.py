@@ -19,7 +19,7 @@ FEEDS = [
     
     {"name": "Bloomberg - Tech",    "url": "https://www.bloomberg.com/feeds/technology/news.rss"},
     
-    # {"name": "XinHua - World",      "url": "https://www.xinhuanet.com/english/rss/worldrss.xml"},
+    {"name": "XinHua - World",      "url": "https://www.xinhuanet.com/english/rss/worldrss.xml"},
     # {"name": "XinHua - China",      "url": "https://www.xinhuanet.com/english/rss/chinarss.xml"},
     # {"name": "XinHua - Sci & Tech", "url": "http://www.xinhuanet.com/english/rss/scirss.xml"},
 

@@ -37,6 +37,9 @@ CATEGORY_COLORS = {
     "Other":                  0x95a5a6,
 }
 
+
+
+
 def make_embed(cluster: dict) -> discord.Embed:
     outlets = json.loads(cluster["outlets"]) if isinstance(cluster["outlets"], str) else cluster["outlets"]
     color = CATEGORY_COLORS.get(cluster["category"], 0x95a5a6)
@@ -44,9 +47,9 @@ def make_embed(cluster: dict) -> discord.Embed:
     # Weight indicator — more outlets = more prominent label
     n = len(outlets)
     if n >= 4:
-        weight = f"🔥 {n} sources"
+        weight = f"{n} sources"
     elif n >= 2:
-        weight = f"📡 {n} sources"
+        weight = f"{n} sources"
     else:
         weight = None
 
@@ -198,7 +201,7 @@ async def digest_loop():
         digest_limit = await loop.run_in_executor(None, db.get_guild_limit, sub["guild_id"])
         to_send = filtered[:digest_limit]
         try:
-            await send_clusters(channel, to_send, header=f"📰 News Digest (every {interval_hours}h)")
+            await send_clusters(channel, to_send, header=f"News Digest (every {interval_hours}h)")
             await loop.run_in_executor(None, db.update_last_posted, sub["guild_id"])
             await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in to_send])
         except discord.Forbidden:
@@ -223,14 +226,14 @@ async def cmd_digest(interaction: discord.Interaction, category: str = None, lim
         clusters = db.get_recent_clusters(category_filter=category)
         if sub and not category:
             clusters = apply_filters(clusters, sub)
-        header = f"📰 Latest: {category}" if category else "📰 Latest Stories"
+        header = f"Latest: {category}" if category else "Latest Stories"
         await send_clusters(interaction.channel, clusters[:effective_limit], header=header)
         await interaction.followup.send("Done.", ephemeral=True)
 
     try:
         await asyncio.wait_for(_run(), timeout=10)
     except asyncio.TimeoutError:
-        await interaction.followup.send("⏱ Timed out — try again in a moment.", ephemeral=True)
+        await interaction.followup.send("Timed out — try again in a moment.", ephemeral=True)
 
 
 @bot.tree.command(name="stopdigest", description="Stop automatic digests for this server")
@@ -260,6 +263,28 @@ async def cmd_setup(interaction: discord.Interaction):
         "Use `/setinterval` to set how often, `/focus` to filter by topic.",
         ephemeral=True,
     )
+
+@bot.tree.command(
+    name = "onn", 
+    description="Real news, Real Reporting", 
+)
+async def cmd_onn(interaction: discord.Interaction, limit: int= 5):
+    await interaction.response.defer()
+    ONN_URL = "https://www.theonion.com/rss"
+    header = f"The REAL News"
+    parsed = feedparser.parse(ONN_URL)
+    entries = parsed.entries[:limit]
+
+    for entry in entries:
+        embed = discord.Embed(description = entry.title, color = 0x006b3a)
+        embed.set_author(name = "TRUSTED NEWS")
+        embed.add_field(name="Read more", value=f"[The Onion]({entry.link})", inline=False)
+        embeds.append(embed)
+
+    await interaction.channel.send(f"**{header}**")
+    await interaction.channel.send(embeds=embeds)
+    await interaction.followup.send(".", ephemeral=True)
+    
 
 
 @bot.tree.command(name="categories", description="List available topic categories")
@@ -526,6 +551,8 @@ async def cmd_setlimit(interaction: discord.Interaction, count: int):
         f"Digest will now show up to **{count}** stories per run.", ephemeral=True
     )
 
+# @bot.tree.command(name"History", description="Today in History...")
+
 
 @bot.tree.command(name="forcedigest", description="Immediately trigger the auto-digest for this server (for testing)")
 async def cmd_forcedigest(interaction: discord.Interaction):
@@ -543,7 +570,7 @@ async def cmd_forcedigest(interaction: discord.Interaction):
     digest_limit = await loop.run_in_executor(None, db.get_guild_limit, str(interaction.guild_id))
     to_send = filtered[:digest_limit]
     channel = bot.get_channel(int(sub["channel_id"]))
-    await send_clusters(channel, to_send, header=f"📰 News Digest (limit {digest_limit})")
+    await send_clusters(channel, to_send, header=f"News Digest (limit {digest_limit})")
     await loop.run_in_executor(None, db.update_last_posted, sub["guild_id"])
     await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in to_send])
     await interaction.followup.send(f"Done — posted {len(to_send)} stories.", ephemeral=True)
