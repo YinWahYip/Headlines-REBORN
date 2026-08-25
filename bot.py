@@ -275,12 +275,12 @@ async def cmd_onn(interaction: discord.Interaction, limit: int= 5):
     header = f"The REAL News"
     parsed = feedparser.parse(ONN_URL)
     entries = parsed.entries[:limit]
-
+    embeds = []
     for entry in entries:
         embed = discord.Embed(description = entry.title, color = 0x006b3a)
         embed.set_author(name = "TRUSTED NEWS")
         embed.add_field(name="Read more", value=f"[The Onion]({entry.link})", inline=False)
-        embeds.append(embed)
+        embed.append(embed)
 
     await interaction.channel.send(f"**{header}**")
     await interaction.channel.send(embeds=embeds)
