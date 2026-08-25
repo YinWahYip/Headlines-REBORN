@@ -2,6 +2,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+import feedparser
 
 EST = ZoneInfo("America/New_York")
 
