@@ -267,7 +267,7 @@ async def cmd_setup(interaction: discord.Interaction):
 
 @bot.tree.command(
     name = "onn", 
-    description="Real news, Real Reporting", 
+    description="America's Finest News Source", 
 )
 async def cmd_onn(interaction: discord.Interaction, limit: int= 5):
     await interaction.response.defer()
