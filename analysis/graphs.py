@@ -235,22 +235,35 @@ def main():
                         help="topics: which tag kinds to include, comma-separated")
     args = parser.parse_args()
 
+    kinds = {k.strip() for k in args.kinds.split(",") if k.strip()}
+    unknown = kinds - set(KIND_SHAPES)
+    if unknown:
+        parser.error(f"unknown --kinds {', '.join(sorted(unknown))}; choose from {', '.join(KIND_SHAPES)}")
+
     stories = load_stories(args.days)
-    stamp = datetime.now().strftime("%Y-%m-%d")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")  # each run gets its own file
 
     if args.command == "stats":
         print_stats(stories)
         return
 
     if args.command == "topics":
-        kinds = {k.strip() for k in args.kinds.split(",") if k.strip()}
-        G = build_topic_graph(stories, args.min_stories, args.max_nodes, args.min_edge, kinds)
         if not any(s["tags"] for s in stories):
             print("No tagged stories yet — run analysis/backfill_tags.py, or wait for the bot to tag new ones.")
             return
-        path = write_graph(G, f"topics_{args.days}d_{stamp}", f"Topics, last {args.days} days")
+        G = build_topic_graph(stories, args.min_stories, args.max_nodes, args.min_edge, kinds)
+        if G.number_of_nodes() == 0:
+            print(f"No tags appear in at least {args.min_stories} stories with these filters — "
+                  "try --min-stories 1, more --days, or more --kinds.")
+            return
+        kind_label = "" if kinds == set(KIND_SHAPES) else "_" + "-".join(sorted(kinds))
+        heading = f"Topics, last {args.days} days" + (f" ({', '.join(sorted(kinds))})" if kind_label else "")
+        path = write_graph(G, f"topics_{args.days}d{kind_label}_{stamp}", heading)
     else:
         G = build_outlet_graph(stories)
+        if G.number_of_nodes() == 0:
+            print("No stories in this time range — try more --days.")
+            return
         path = write_graph(G, f"outlets_{args.days}d_{stamp}", f"Outlet co-coverage, last {args.days} days")
 
     print(f"{G.number_of_nodes()} nodes, {G.number_of_edges()} links → {path}")
