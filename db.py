@@ -122,6 +122,15 @@ def init_db():
                 _execute(conn, f"ALTER TABLE subscriptions ADD COLUMN {col} {definition}")
         except Exception:
             pass  # column already exists
+    # The feed once labelled "Google" is a Google News search for Reuters articles —
+    # relabel stored data as Reuters. Safe to run on every startup.
+    with get_conn() as conn:
+        _execute(conn, "UPDATE articles SET source = 'Reuters' WHERE source = 'Google'")
+        for table, col in (("clusters", "outlets"), ("subscriptions", "sources")):
+            _execute(conn,
+                f"UPDATE {table} SET {col} = REPLACE({col}, %s, %s) WHERE {col} LIKE %s",
+                ('"Google"', '"Reuters"', '%"Google"%'),
+            )
     # New servers default to a 12h digest (existing servers keep their setting)
     with get_conn() as conn:
         _execute(conn, "ALTER TABLE subscriptions ALTER COLUMN interval_hours SET DEFAULT 12")

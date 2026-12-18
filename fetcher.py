@@ -29,6 +29,15 @@ def _is_fresh(entry) -> bool:
     return age <= timedelta(hours=FRESHNESS_HOURS)
 
 
+def _clean_title(entry, title: str) -> str:
+    """Google News feeds end every headline with " - <outlet>"; drop it, since the
+    outlet is shown separately."""
+    outlet = (entry.get("source") or {}).get("title")
+    if outlet and title.endswith(f" - {outlet}"):
+        return title[: -len(outlet) - 3].strip()
+    return title
+
+
 def _is_article(url: str, title: str) -> bool:
     url_lower = url.lower()
     title_lower = title.lower()
@@ -62,7 +71,7 @@ def fetch_new_articles() -> list[dict]:
             if feed_count >= MAX_PER_FEED:
                 break
             url = entry.get("link", "").strip()
-            title = entry.get("title", "").strip()
+            title = _clean_title(entry, entry.get("title", "").strip())
             if not url or not title:
                 continue
             if not _is_article(url, title):
