@@ -5,3 +5,4 @@ newsbot.db
 .env
 newsbot.db
 __pycache__/
+analysis/output/

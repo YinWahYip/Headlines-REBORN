@@ -9,7 +9,8 @@ ET = ZoneInfo("America/New_York")
 
 FEED_TIMEOUT_SEC = 7  # max seconds to wait for any single feed
 
-MAX_PER_FEED = 2  # hard cap on new articles pulled per source per fetch
+MAX_PER_FEED = 15  # cap on new articles pulled per source per fetch — high enough to see
+                   # which stories several outlets are covering at once
 
 FRESHNESS_HOURS = 36  # reject articles older than this
 

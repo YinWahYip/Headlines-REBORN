@@ -4,9 +4,10 @@ Discord bot that pulls RSS headlines from multiple news sources, uses an LLM to 
 
 ## How it works
 
-1. Every 60 minutes the bot fetches new articles from configured RSS feeds
-2. New headlines are sent to Claude Haiku in batches, which groups them into stories, assigns a category, and writes a short summary
-3. Stories are stored in a Postgres database and surfaced via Discord slash commands or posted automatically on a schedule
+1. Every 4 hours the bot fetches new articles from a wide range of RSS feeds (up to 15 per outlet)
+2. New headlines are sent to Claude Haiku in batches along with the stories from the last 24 hours. Claude attaches each headline to an existing story when it's the same event, or starts a new story with a category and short summary — so a story reported by NPR in the morning and the BBC at noon counts as one story covered by two outlets
+3. Each story is also tagged with the people, organizations, places, and topics it involves (used for the analysis graphs)
+4. Stories are stored in a Postgres database. Automatic digests post the stories covered by the most outlets since the last digest; slash commands let you browse too
 
 ---
 
@@ -106,23 +107,7 @@ Examples:
 ### `/sources`
 List all available news sources and which ones are active for this server.
 
-NPR: [https://feeds.npr.org/1001/rss.xml](https://feeds.npr.org/1001/rss.xml)
-
-AP News: [https://feedx.net/rss/ap.xml](https://feedx.net/rss/ap.xml)
-
-ABC News: [https://abcnews.com/abcnews/topstories](https://abcnews.com/abcnews/topstories)
-
-Google: [https://news.google.com/rss/search?q=site%3Areuters.com&hl=en-US&gl=US&ceid=US%3Aen](https://news.google.com/rss/search?q=site%3Areuters.com&hl=en-US&gl=US&ceid=US%3Aen)
-
-AP News: [https://rsshub.app/apnews/topics/apf-topnews](https://rsshub.app/apnews/topics/apf-topnews)
-
-Bloomberg - Tech: [https://www.bloomberg.com/feeds/technology/news.rss](https://www.bloomberg.com/feeds/technology/news.rss)
-
-XinHua - World: [https://www.xinhuanet.com/english/rss/worldrss.xml](https://www.xinhuanet.com/english/rss/worldrss.xml)
-
-XinHua - China: [https://www.xinhuanet.com/english/rss/chinarss.xml](https://www.xinhuanet.com/english/rss/chinarss.xml)
-
-XinHua - Sci & Tech: [http://www.xinhuanet.com/english/rss/scirss.xml](http://www.xinhuanet.com/english/rss/scirss.xml)
+Sources are configured in `config.py` (see [Adding news sources](#adding-news-sources)). Currently: NPR, ABC News, Reuters (via Google News), Bloomberg Tech, Xinhua, BBC, The Guardian, Al Jazeera, New York Times, Fox News, CBS News, The Hill, CNBC, and the South China Morning Post.
 
 ---
 
@@ -172,6 +157,31 @@ Filters are applied in this order:
 3. **Sources** — if set, only stories from these outlets are shown
 
 The automatic digest only posts stories that haven't been sent yet, and only stories with an article published since the previous digest (the last N hours, or the last 24 hours with `/settime`). Stories covered by more outlets come first, then the most recent. `/digest` always shows the most recent stories regardless of whether they've been auto-posted.
+
+---
+
+## Analysis and graphs
+
+The `analysis/` folder has scripts for exploring what the bot has collected. They only read the database and don't affect the bot.
+
+```bash
+pip install -r requirements.txt -r analysis/requirements.txt
+python analysis/graphs.py stats   --days 7   # categories, outlets, top people/places/topics, most-covered stories
+python analysis/graphs.py topics  --days 7   # network of people/organizations/places/topics that appear in the same stories
+python analysis/graphs.py outlets --days 7   # network of outlets that covered the same stories
+```
+
+Graphs are saved to `analysis/output/` as an interactive `.html` file (open in any browser; hover for details, drag to rearrange) and a `.gexf` file for [Gephi](https://gephi.org/). In the topic graph, node size is how many stories mention it, shape is the kind (● person, ■ organization, ▲ place, ◆ topic), color groups topics that tend to appear together, and line thickness is how many stories they share.
+
+Useful options for `topics`: `--min-stories 3` hides rare tags, `--max-nodes 80` keeps the graph readable, `--kinds person,place` shows only some kinds.
+
+Stories collected before tagging was added have no tags. To tag them (uses Claude API credits, asks first):
+
+```bash
+python analysis/backfill_tags.py --days 30
+```
+
+These scripts need `DATABASE_URL` (and `ANTHROPIC_API_KEY` for the backfill) in `.env`.
 
 ---
 

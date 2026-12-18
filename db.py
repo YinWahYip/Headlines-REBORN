@@ -85,6 +85,14 @@ def init_db():
             )
         """)
         _execute(conn, """
+            CREATE TABLE IF NOT EXISTS cluster_tags (
+                cluster_id  INTEGER REFERENCES clusters(id),
+                kind        TEXT NOT NULL,   -- person | organization | place | topic
+                name        TEXT NOT NULL,
+                PRIMARY KEY (cluster_id, kind, name)
+            )
+        """)
+        _execute(conn, """
             CREATE TABLE IF NOT EXISTS subscriptions (
                 guild_id        TEXT PRIMARY KEY,
                 channel_id      TEXT NOT NULL,
@@ -156,6 +164,59 @@ def insert_cluster(summary: str, category: str, outlets: list, article_ids: list
         return cluster_id
 
 
+def get_active_stories(hours: int, limit: int) -> list:
+    """Stories that gained an article in the last `hours`, newest first — the list new
+    headlines are matched against so one story isn't split across fetches."""
+    cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+    with get_conn() as conn:
+        return _fetchall(conn,
+            "SELECT id, summary, category, outlets FROM clusters WHERE id IN ("
+            "  SELECT ca.cluster_id FROM cluster_articles ca "
+            "  JOIN articles a ON a.id = ca.article_id WHERE a.seen_at >= %s"
+            ") ORDER BY id DESC LIMIT %s",
+            (cutoff, limit),
+        )
+
+
+def add_articles_to_cluster(cluster_id: int, article_ids: list, outlets: list):
+    """Attach newly fetched articles to an existing story and update its outlet list."""
+    with get_conn() as conn:
+        _executemany(conn,
+            "INSERT INTO cluster_articles VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            [(cluster_id, aid) for aid in article_ids],
+        )
+        _execute(conn,
+            "UPDATE clusters SET outlets = %s WHERE id = %s",
+            (json.dumps(outlets), cluster_id),
+        )
+
+
+def add_cluster_tags(cluster_id: int, tags: list):
+    """tags: list of (kind, name) — people, organizations, places, and topics in a story."""
+    if not tags:
+        return
+    with get_conn() as conn:
+        _executemany(conn,
+            "INSERT INTO cluster_tags (cluster_id, kind, name) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            [(cluster_id, kind, name) for kind, name in tags],
+        )
+
+
+def get_untagged_clusters(days: int, limit: int) -> list:
+    """For backfilling tags: recent stories with no tags yet, plus their headlines."""
+    cutoff = (datetime.utcnow() - timedelta(days=days)).isoformat()
+    with get_conn() as conn:
+        return _fetchall(conn,
+            "SELECT c.id, c.summary, "
+            "  (SELECT string_agg(a.title, ' | ') FROM cluster_articles ca "
+            "   JOIN articles a ON a.id = ca.article_id WHERE ca.cluster_id = c.id) AS titles "
+            "FROM clusters c WHERE c.created_at >= %s "
+            "AND NOT EXISTS (SELECT 1 FROM cluster_tags t WHERE t.cluster_id = c.id) "
+            "ORDER BY c.id DESC LIMIT %s",
+            (cutoff, limit),
+        )
+
+
 def get_unposted_clusters(category_filter: str = None, max_age_hours: int = 48) -> list:
     cutoff = (datetime.utcnow() - timedelta(hours=max_age_hours)).isoformat()
     with get_conn() as conn:
@@ -171,8 +232,10 @@ def get_unposted_clusters(category_filter: str = None, max_age_hours: int = 48) 
 
 
 def get_digest_candidates(window_hours: int) -> list:
-    """Unposted clusters created in the last window_hours, one row per (cluster, article)
-    with that article's published_at / seen_at, so callers can check how fresh each story is."""
+    """Unposted stories that gained an article in the last window_hours, one row per
+    (story, article) with that article's published_at / seen_at, so callers can check
+    how fresh each story is. Stories can keep growing across fetches, so this looks at
+    when their articles arrived rather than when the story was first created."""
     cutoff = (datetime.utcnow() - timedelta(hours=window_hours)).isoformat()
     with get_conn() as conn:
         return _fetchall(conn,
@@ -180,7 +243,10 @@ def get_digest_candidates(window_hours: int) -> list:
             "FROM clusters c "
             "JOIN cluster_articles ca ON ca.cluster_id = c.id "
             "JOIN articles a ON a.id = ca.article_id "
-            "WHERE c.posted = 0 AND c.created_at >= %s",
+            "WHERE c.posted = 0 AND c.id IN ("
+            "  SELECT ca2.cluster_id FROM cluster_articles ca2 "
+            "  JOIN articles a2 ON a2.id = ca2.article_id WHERE a2.seen_at >= %s"
+            ")",
             (cutoff,),
         )
 
