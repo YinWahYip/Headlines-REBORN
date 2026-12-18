@@ -11,6 +11,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import db
+import digest_schedule as sched
 import fetcher
 import pipeline
 from config import DISCORD_TOKEN, FETCH_INTERVAL_MINUTES, CATEGORIES, FEEDS
@@ -147,7 +148,7 @@ async def on_ready():
     await bot.http.bulk_upsert_global_commands(bot.application_id, [])
     fetch_loop.start()
     digest_loop.start()
-    print(f"[bot] Ready as {bot.user} — fetch every {FETCH_INTERVAL_MINUTES}min, digest check every hour")
+    print(f"[bot] Ready as {bot.user} — fetch every {FETCH_INTERVAL_MINUTES}min, digest check every minute")
 
 # ── Background tasks ──────────────────────────────────────────────────────────
 
@@ -170,28 +171,37 @@ async def fetch_loop():
         print(f"[fetch_loop] Error (will retry next cycle): {e}")
 
 
-@tasks.loop(minutes=60)
+@tasks.loop(minutes=1)
 async def digest_loop():
-    """Check every hour whether any guild is due for a digest."""
+    """Check every minute whether any guild is due for a digest."""
+    try:
+        await _digest_tick()
+    except Exception as e:  # an uncaught error would stop the loop for good
+        print(f"[digest_loop] Error (will retry next minute): {e}")
+
+
+async def _digest_tick():
     loop = asyncio.get_event_loop()
     now = datetime.utcnow()
     subs = await loop.run_in_executor(None, db.get_all_subscriptions)
 
     for sub in subs:
-        interval_hours = sub.get("interval_hours", 24)
-        last_posted = sub.get("last_posted_at")
-
-        # Determine if this guild is due
-        if last_posted:
-            due_at = datetime.fromisoformat(last_posted) + timedelta(hours=interval_hours)
-            if now < due_at:
-                continue  # not yet
+        # Either every N hours or daily at a set local time — see digest_schedule.py
+        try:
+            posted_at = sched.due_post_time(sub, now)
+        except Exception as e:
+            print(f"[digest_loop] guild {sub['guild_id']}: bad schedule ({e})")
+            continue
+        if posted_at is None:
+            continue  # not yet
 
         channel = bot.get_channel(int(sub["channel_id"]))
         if not channel:
             continue
 
-        clusters = await loop.run_in_executor(None, db.get_unposted_clusters)
+        window = sched.window_hours(sub)
+        rows = await loop.run_in_executor(None, db.get_digest_candidates, window)
+        clusters = sched.pick_stories(rows, window, now)
         filtered = apply_filters(clusters, sub)
 
         print(f"[digest_loop] guild {sub['guild_id']}: {len(clusters)} unposted clusters, {len(filtered)} after filters")
@@ -202,8 +212,8 @@ async def digest_loop():
         digest_limit = await loop.run_in_executor(None, db.get_guild_limit, sub["guild_id"])
         to_send = filtered[:digest_limit]
         try:
-            await send_clusters(channel, to_send, header=f"News Digest (every {interval_hours}h)")
-            await loop.run_in_executor(None, db.update_last_posted, sub["guild_id"])
+            await send_clusters(channel, to_send, header=f"News Digest ({sched.describe(sub)})")
+            await loop.run_in_executor(None, db.update_last_posted, sub["guild_id"], posted_at)
             await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in to_send])
         except discord.Forbidden:
             print(f"[bot] No permission to post in channel {sub['channel_id']}")
@@ -253,7 +263,7 @@ async def cmd_stopdigest(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(name="setup", description="Set this channel to receive the daily digest")
+@bot.tree.command(name="setup", description="Set this channel to receive the automatic digest")
 async def cmd_setup(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.manage_channels:
         await interaction.response.send_message("You need Manage Channels permission.", ephemeral=True)
@@ -261,7 +271,8 @@ async def cmd_setup(interaction: discord.Interaction):
     db.upsert_subscription(str(interaction.guild_id), str(interaction.channel_id))
     await interaction.response.send_message(
         "This channel will receive the automatic digest. "
-        "Use `/setinterval` to set how often, `/focus` to filter by topic.",
+        "Use `/settime` to post daily at a set time, `/setinterval` to post every N hours, "
+        "`/focus` to filter by topic.",
         ephemeral=True,
     )
 
@@ -421,18 +432,18 @@ async def cmd_status(interaction: discord.Interaction):
         lines.append("Last fetch: not yet (restarts clear this)")
 
     if sub:
-        interval = sub.get("interval_hours", 24)
+        tz_name = sub.get("tz_name") or sched.DEFAULT_TZ
         last_posted = sub.get("last_posted_at")
-        lines.append(f"Digest interval: every {interval}h")
-        if last_posted:
-            try:
-                dt = datetime.fromisoformat(last_posted).replace(tzinfo=timezone.utc).astimezone(EST)
-                lines.append(f"Last digest posted: {dt.strftime('%b %d %I:%M %p ET')}")
-                next_post = dt + timedelta(hours=interval)
-                lines.append(f"Next digest: {next_post.strftime('%b %d %I:%M %p ET')}")
-                lines.append(f"Current digest limit: {sub.get('digest_limit') or 10}")
-            except ValueError:
-                pass
+        lines.append(f"Digest schedule: {sched.describe(sub)}")
+        try:
+            if last_posted:
+                lines.append(f"Last digest posted: {sched.format_local(datetime.fromisoformat(last_posted), tz_name)}")
+            next_post = sched.next_post_at(sub, datetime.utcnow())
+            if next_post:
+                lines.append(f"Next digest: {sched.format_local(next_post, tz_name)}")
+        except ValueError:
+            pass
+        lines.append(f"Current digest limit: {sub.get('digest_limit') or 10}")
         blacklisted = json.loads(sub.get("blacklist") or "[]")
         focused = json.loads(sub.get("categories") or "[]")
         if blacklisted:
@@ -566,7 +577,9 @@ async def cmd_forcedigest(interaction: discord.Interaction):
     if not sub:
         await interaction.followup.send("No digest channel set. Run `/setup` first.", ephemeral=True)
         return
-    clusters = await loop.run_in_executor(None, db.get_unposted_clusters)
+    window = sched.window_hours(sub)
+    rows = await loop.run_in_executor(None, db.get_digest_candidates, window)
+    clusters = sched.pick_stories(rows, window, datetime.utcnow())
     filtered = apply_filters(clusters, sub)
     digest_limit = await loop.run_in_executor(None, db.get_guild_limit, str(interaction.guild_id))
     to_send = filtered[:digest_limit]
@@ -578,7 +591,7 @@ async def cmd_forcedigest(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="setinterval", description="Set how often the digest posts automatically (in hours)")
-@app_commands.describe(hours="Posting interval in hours, e.g. 6, 12, or 24")
+@app_commands.describe(hours="Posting interval in hours, e.g. 6, 12 (default), or 24")
 async def cmd_setinterval(interaction: discord.Interaction, hours: int):
     if not interaction.user.guild_permissions.manage_channels:
         await interaction.response.send_message("You need Manage Channels permission.", ephemeral=True)
@@ -599,9 +612,70 @@ async def cmd_setinterval(interaction: discord.Interaction, hours: int):
 
     cats = json.loads(sub["categories"])
     db.upsert_subscription(str(interaction.guild_id), sub["channel_id"], categories=cats, interval_hours=hours)
+    db.set_schedule(str(interaction.guild_id), None)  # switch off daily-time mode
     await interaction.response.send_message(
         f"Digest will now post every **{hours} hour{'s' if hours != 1 else ''}**.", ephemeral=True
     )
+
+
+@bot.tree.command(name="settime", description="Post the digest once a day at a set time (default timezone: Eastern)")
+@app_commands.describe(
+    time="e.g. 7am, 7:30 PM, or 19:30 — or 'off' to go back to /setinterval",
+    timezone="Defaults to Eastern (ET). e.g. ET, PT, UTC, Europe/London",
+)
+async def cmd_settime(interaction: discord.Interaction, time: str, timezone: str = None):
+    if not interaction.user.guild_permissions.manage_channels:
+        await interaction.response.send_message("You need Manage Channels permission.", ephemeral=True)
+        return
+
+    guild_id = str(interaction.guild_id)
+    sub = db.get_subscription(guild_id)
+    if not sub:
+        await interaction.response.send_message("No digest channel set. Run `/setup` first.", ephemeral=True)
+        return
+
+    if time.strip().lower() in ("off", "none", "clear"):
+        db.set_schedule(guild_id, None)
+        await interaction.response.send_message(
+            f"Daily time cleared — digest posts every **{sub.get('interval_hours') or sched.DEFAULT_INTERVAL_HOURS}h** again.",
+            ephemeral=True,
+        )
+        return
+
+    post_time = sched.parse_time(time)
+    if not post_time:
+        await interaction.response.send_message(
+            "Couldn't read that time. Try something like `7am`, `7:30 PM`, or `19:30`.", ephemeral=True
+        )
+        return
+
+    # Keep the server's current timezone unless a new one is given
+    tz_name = sched.parse_timezone(timezone) if timezone else (sub.get("tz_name") or sched.DEFAULT_TZ)
+    if not tz_name:
+        await interaction.response.send_message(
+            f"Unknown timezone `{timezone}`. Try `ET`, `PT`, `UTC`, or a name like `Europe/London`.",
+            ephemeral=True,
+        )
+        return
+
+    db.set_schedule(guild_id, post_time, tz_name)
+    updated = {**sub, "post_time": post_time, "tz_name": tz_name}
+    next_post = sched.next_post_at(updated, datetime.utcnow())
+    await interaction.response.send_message(
+        f"Digest will now post **{sched.describe(updated)}** ({tz_name}).\n"
+        f"Next digest: {sched.format_local(next_post, tz_name)}",
+        ephemeral=True,
+    )
+
+
+@cmd_settime.autocomplete("timezone")
+async def settime_timezone_autocomplete(interaction: discord.Interaction, current: str):
+    q = current.strip().lower()
+    choices = [(label, tz) for label, tz in sched.COMMON_TIMEZONES if q in label.lower() or q in tz.lower()]
+    if q:
+        common = {tz for _, tz in choices}
+        choices += [(tz, tz) for tz in sched.all_timezones() if q in tz.lower() and tz not in common]
+    return [app_commands.Choice(name=label, value=tz) for label, tz in choices[:25]]
 
 
 # ── Dev utilities ─────────────────────────────────────────────────────────────

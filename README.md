@@ -34,7 +34,7 @@ Register the current channel to receive automatic digests. Requires **Manage Cha
 ---
 
 ### `/setinterval`
-Set how often the bot auto-posts a digest to the registered channel. Default is 24 hours.
+Set how often the bot auto-posts a digest to the registered channel. Default is 12 hours. Also turns off a daily time set with `/settime`.
 
 | Option | Description |
 |--------|-------------|
@@ -44,6 +44,25 @@ Example:
 ```
 /setinterval hours:6
 ```
+
+---
+
+### `/settime`
+Post the digest once a day at a set time instead of every N hours. Timezones are handled properly, including daylight saving. Defaults to Eastern (ET).
+
+| Option | Description |
+|--------|-------------|
+| `time` | e.g. `7am`, `7:30 PM`, `19:30` — or `off` to go back to `/setinterval` |
+| `timezone` | Optional. `ET`, `CT`, `MT`, `PT`, `UTC`, or any name like `Europe/London` (autocompletes) |
+
+Examples:
+```
+/settime time:7am
+/settime time:6:30 PM timezone:PT
+/settime time:off
+```
+
+If the bot is offline at the set time, it posts when it comes back if that's within an hour; otherwise it waits for the next day.
 
 ---
 
@@ -152,7 +171,7 @@ Filters are applied in this order:
 2. **Focus (whitelist)** — if set, only these categories are shown
 3. **Sources** — if set, only stories from these outlets are shown
 
-The automatic digest only posts stories that haven't been sent yet. `/digest` always shows the most recent stories regardless of whether they've been auto-posted.
+The automatic digest only posts stories that haven't been sent yet, and only stories with an article published since the previous digest (the last N hours, or the last 24 hours with `/settime`). Stories covered by more outlets come first, then the most recent. `/digest` always shows the most recent stories regardless of whether they've been auto-posted.
 
 ---
 

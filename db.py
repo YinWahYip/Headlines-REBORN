@@ -92,24 +92,31 @@ def init_db():
                 blacklist       TEXT NOT NULL DEFAULT '[]',
                 sources         TEXT NOT NULL DEFAULT '[]',
                 digest_limit    INTEGER NOT NULL DEFAULT 10,
-                interval_hours  INTEGER NOT NULL DEFAULT 24,
-                last_posted_at  TEXT
+                interval_hours  INTEGER NOT NULL DEFAULT 12,
+                last_posted_at  TEXT,
+                post_time       TEXT,
+                tz_name         TEXT NOT NULL DEFAULT 'America/New_York'
             )
         """)
     # Add columns if upgrading from older schema — each in its own transaction
     for col, definition in [
-        ("interval_hours", "INTEGER NOT NULL DEFAULT 24"),
+        ("interval_hours", "INTEGER NOT NULL DEFAULT 12"),
         ("last_posted_at", "TEXT"),
         ("blacklist", "TEXT NOT NULL DEFAULT '[]'"),
         ("sources", "TEXT NOT NULL DEFAULT '[]'"),
         ("digest_limit", "INTEGER NOT NULL DEFAULT 10"),
         ("category_cap", "INTEGER"),
+        ("post_time", "TEXT"),  # "HH:MM" (24h) in tz_name; NULL = use interval_hours
+        ("tz_name", "TEXT NOT NULL DEFAULT 'America/New_York'"),
     ]:
         try:
             with get_conn() as conn:
                 _execute(conn, f"ALTER TABLE subscriptions ADD COLUMN {col} {definition}")
         except Exception:
             pass  # column already exists
+    # New servers default to a 12h digest (existing servers keep their setting)
+    with get_conn() as conn:
+        _execute(conn, "ALTER TABLE subscriptions ALTER COLUMN interval_hours SET DEFAULT 12")
 
 
 # ── Articles ──────────────────────────────────────────────────────────────────
@@ -159,6 +166,21 @@ def get_unposted_clusters(category_filter: str = None, max_age_hours: int = 48) 
             )
         return _fetchall(conn,
             "SELECT * FROM clusters WHERE posted = 0 AND created_at >= %s ORDER BY created_at",
+            (cutoff,),
+        )
+
+
+def get_digest_candidates(window_hours: int) -> list:
+    """Unposted clusters created in the last window_hours, one row per (cluster, article)
+    with that article's published_at / seen_at, so callers can check how fresh each story is."""
+    cutoff = (datetime.utcnow() - timedelta(hours=window_hours)).isoformat()
+    with get_conn() as conn:
+        return _fetchall(conn,
+            "SELECT c.*, a.published_at AS article_published_at, a.seen_at AS article_seen_at "
+            "FROM clusters c "
+            "JOIN cluster_articles ca ON ca.cluster_id = c.id "
+            "JOIN articles a ON a.id = ca.article_id "
+            "WHERE c.posted = 0 AND c.created_at >= %s",
             (cutoff,),
         )
 
@@ -216,12 +238,27 @@ def upsert_subscription(guild_id: str, channel_id: str, categories: list = None,
         )
 
 
-def update_last_posted(guild_id: str):
+def update_last_posted(guild_id: str, posted_at: datetime | None = None):
     with get_conn() as conn:
         _execute(conn,
             "UPDATE subscriptions SET last_posted_at = %s WHERE guild_id = %s",
-            (datetime.utcnow().isoformat(), guild_id),
+            ((posted_at or datetime.utcnow()).isoformat(), guild_id),
         )
+
+
+def set_schedule(guild_id: str, post_time: str | None, tz_name: str | None = None):
+    """Set a daily post time ("HH:MM", 24h) in tz_name, or None to go back to interval mode."""
+    with get_conn() as conn:
+        if tz_name:
+            _execute(conn,
+                "UPDATE subscriptions SET post_time = %s, tz_name = %s WHERE guild_id = %s",
+                (post_time, tz_name, guild_id),
+            )
+        else:
+            _execute(conn,
+                "UPDATE subscriptions SET post_time = %s WHERE guild_id = %s",
+                (post_time, guild_id),
+            )
 
 
 def get_subscription(guild_id: str) -> dict | None:
