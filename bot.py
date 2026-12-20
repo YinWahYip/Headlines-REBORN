@@ -42,6 +42,33 @@ CATEGORY_COLORS = {
 
 
 
+# Discord limits: a field value may be at most 1,024 characters, and all embeds in one
+# message together at most 6,000. Going over either rejects the whole message.
+EMBED_FIELD_LIMIT = 1024
+MESSAGE_EMBED_BUDGET = 5800  # a little under 6,000 for headroom
+MAX_EMBEDS_PER_MESSAGE = 10
+
+
+def _links_field(articles: list) -> str | None:
+    """One link per outlet, joined, kept under Discord's field limit; any that don't
+    fit become "+N more". (Reuters links via Google News run ~300 characters each.)"""
+    seen, links = set(), []
+    for a in articles:
+        if a["source"] not in seen:
+            seen.add(a["source"])
+            links.append(f"[{a['source']}]({a['url']})")
+    reserve = len("  ·  +99 more")
+    parts = []
+    for link in links:
+        if len("  ·  ".join(parts + [link])) + reserve > EMBED_FIELD_LIMIT:
+            break
+        parts.append(link)
+    value = "  ·  ".join(parts)
+    if len(parts) < len(links):
+        value += ("  ·  " if value else "") + f"+{len(links) - len(parts)} more"
+    return value or None
+
+
 def make_embed(cluster: dict) -> discord.Embed:
     outlets = json.loads(cluster["outlets"]) if isinstance(cluster["outlets"], str) else cluster["outlets"]
     color = CATEGORY_COLORS.get(cluster["category"], 0x95a5a6)
@@ -63,9 +90,8 @@ def make_embed(cluster: dict) -> discord.Embed:
     embed.set_author(name=author)
 
     # Add per-source article links
-    articles = db.get_cluster_articles(cluster["id"])
-    if articles:
-        links = "  ·  ".join(f"[{a['source']}]({a['url']})" for a in articles)
+    links = _links_field(db.get_cluster_articles(cluster["id"]))
+    if links:
         embed.add_field(name="Read more", value=links, inline=False)
 
     # Timestamp: when the cluster was processed
@@ -110,21 +136,43 @@ def apply_filters(clusters: list, sub: dict) -> list:
     return capped
 
 
-def chunk(lst, size):
-    for i in range(0, len(lst), size):
-        yield lst[i:i + size]
+def pack_embeds(items: list) -> list[list]:
+    """Group (cluster, embed) pairs into messages that fit Discord's limits:
+    at most 10 embeds and MESSAGE_EMBED_BUDGET characters of embeds per message."""
+    batches, current, size = [], [], 0
+    for item in items:
+        n = len(item[1])
+        if current and (len(current) == MAX_EMBEDS_PER_MESSAGE or size + n > MESSAGE_EMBED_BUDGET):
+            batches.append(current)
+            current, size = [], 0
+        current.append(item)
+        size += n
+    if current:
+        batches.append(current)
+    return batches
 
 
-async def send_clusters(channel: discord.TextChannel, clusters: list, header: str = None):
-    """Send clusters to a channel in batches of 10 (Discord embed limit)."""
+async def send_clusters(channel: discord.TextChannel, clusters: list, header: str = None) -> list:
+    """Send clusters as embeds, split across as many messages as Discord's size limits
+    need. The header rides in the first message, so a rejected message never leaves a
+    lone header behind. Returns the clusters actually delivered; raises only if
+    nothing could be delivered."""
     if not clusters:
         await channel.send("No new stories right now.")
-        return
-    if header:
-        await channel.send(f"**{header}**")
-    for batch in chunk(clusters, 10):
-        embeds = [make_embed(c) for c in batch]
-        await channel.send(embeds=embeds)
+        return []
+    batches = pack_embeds([(c, make_embed(c)) for c in clusters])
+    sent = []
+    for i, batch in enumerate(batches):
+        content = f"**{header}**" if header and i == 0 else None
+        try:
+            await channel.send(content=content, embeds=[e for _, e in batch])
+        except discord.HTTPException as e:
+            if not sent:
+                raise
+            print(f"[send] stopped after {len(sent)} of {len(clusters)} stories: {e}")
+            break
+        sent.extend(c for c, _ in batch)
+    return sent
 
 
 # ── Lifecycle ─────────────────────────────────────────────────────────────────
@@ -171,6 +219,13 @@ async def fetch_loop():
         print(f"[fetch_loop] Error (will retry next cycle): {e}")
 
 
+# If a digest can't be posted, try again after a pause, and after a few tries skip it
+# until the next scheduled digest — never retry every minute (that spammed the channel).
+DIGEST_RETRY_AFTER = timedelta(minutes=30)
+DIGEST_MAX_ATTEMPTS = 3
+_digest_failures: dict[str, tuple[int, datetime]] = {}  # guild_id -> (failed attempts, next try)
+
+
 @tasks.loop(minutes=1)
 async def digest_loop():
     """Check every minute whether any guild is due for a digest."""
@@ -194,6 +249,10 @@ async def _digest_tick():
             continue
         if posted_at is None:
             continue  # not yet
+        guild = sub["guild_id"]
+        failed, next_try = _digest_failures.get(guild, (0, None))
+        if next_try and now < next_try:
+            continue  # waiting before retrying a failed digest
 
         channel = bot.get_channel(int(sub["channel_id"]))
         if not channel:
@@ -212,11 +271,22 @@ async def _digest_tick():
         digest_limit = await loop.run_in_executor(None, db.get_guild_limit, sub["guild_id"])
         to_send = filtered[:digest_limit]
         try:
-            await send_clusters(channel, to_send, header=f"News Digest ({sched.describe(sub)})")
-            await loop.run_in_executor(None, db.update_last_posted, sub["guild_id"], posted_at)
-            await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in to_send])
-        except discord.Forbidden:
-            print(f"[bot] No permission to post in channel {sub['channel_id']}")
+            sent = await send_clusters(channel, to_send, header=f"News Digest ({sched.describe(sub)})")
+        except discord.HTTPException as e:  # includes Forbidden (no permission)
+            failed += 1
+            if failed >= DIGEST_MAX_ATTEMPTS:
+                print(f"[digest_loop] guild {guild}: giving up on this digest after {failed} attempts: {e}")
+                _digest_failures.pop(guild, None)
+                # count it as done so the next try is the next scheduled digest
+                await loop.run_in_executor(None, db.update_last_posted, guild, posted_at)
+            else:
+                print(f"[digest_loop] guild {guild}: couldn't post ({e}); retrying in "
+                      f"{int(DIGEST_RETRY_AFTER.total_seconds() // 60)} min (attempt {failed}/{DIGEST_MAX_ATTEMPTS})")
+                _digest_failures[guild] = (failed, now + DIGEST_RETRY_AFTER)
+            continue
+        _digest_failures.pop(guild, None)
+        await loop.run_in_executor(None, db.update_last_posted, guild, posted_at)
+        await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in sent])
 
 
 # ── Slash commands ────────────────────────────────────────────────────────────
@@ -584,10 +654,14 @@ async def cmd_forcedigest(interaction: discord.Interaction):
     digest_limit = await loop.run_in_executor(None, db.get_guild_limit, str(interaction.guild_id))
     to_send = filtered[:digest_limit]
     channel = bot.get_channel(int(sub["channel_id"]))
-    await send_clusters(channel, to_send, header=f"News Digest (limit {digest_limit})")
+    try:
+        sent = await send_clusters(channel, to_send, header=f"News Digest (limit {digest_limit})")
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Couldn't post the digest: {e}", ephemeral=True)
+        return
     await loop.run_in_executor(None, db.update_last_posted, sub["guild_id"])
-    await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in to_send])
-    await interaction.followup.send(f"Done — posted {len(to_send)} stories.", ephemeral=True)
+    await loop.run_in_executor(None, db.mark_posted, [c["id"] for c in sent])
+    await interaction.followup.send(f"Done — posted {len(sent)} stories.", ephemeral=True)
 
 
 @bot.tree.command(name="setinterval", description="Set how often the digest posts automatically (in hours)")
